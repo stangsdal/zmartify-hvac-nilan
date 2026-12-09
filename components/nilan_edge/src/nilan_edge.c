@@ -19,7 +19,7 @@
 #include "mbedtls/error.h"
 #include "mqtt_client.h"
 #include "nilan_cts602.h"
-#include "nilan_onboarding.h"
+#include "gateway_onboarding.h"
 #include "net.h"
 #include "nvs.h"
 #include "ota.h"
@@ -92,6 +92,7 @@ static bool mqtt_json_string(const char *payload, const char *key, char *out, si
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
+#if CONFIG_NILAN_ENABLE_DEV_DIAGNOSTICS
 static int append_words(char *out, size_t out_len, int pos, const char *name,
                         const uint16_t *words, size_t count)
 {
@@ -103,6 +104,7 @@ static int append_words(char *out, size_t out_len, int pos, const char *name,
     if ((size_t)pos < out_len) pos += snprintf(out + pos, out_len - (size_t)pos, "]");
     return pos;
 }
+#endif
 
 static void load_mqtt_config(char *uri, size_t uri_len, char *user, size_t user_len,
                              char *password, size_t password_len,
@@ -257,9 +259,9 @@ static int mqtt_state_json(char *out, size_t out_len)
     return result;
 }
 
+#if CONFIG_NILAN_ENABLE_DEV_DIAGNOSTICS
 static esp_err_t raw_get_handler(httpd_req_t *req)
 {
-#if CONFIG_NILAN_ENABLE_DEV_DIAGNOSTICS
     nilan_state_t state = {0};
     nilan_poll_stats_t stats = {0};
     if (!nilan_adapter_get_state(&state, &stats)) return ESP_FAIL;
@@ -281,15 +283,13 @@ static esp_err_t raw_get_handler(httpd_req_t *req)
     if (pos < 0 || (size_t)pos >= sizeof(body)) return ESP_FAIL;
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, body, pos);
-#else
-    return httpd_resp_send_404(req);
-#endif
 }
+#endif
 
 static esp_err_t ventilation_post_handler(httpd_req_t *req)
 {
 #if CONFIG_NILAN_ENABLE_DEV_WRITES
-    if (!nilan_onboarding_authorized(req)) return ESP_OK;
+    if (!gateway_onboarding_authorized(req)) return ESP_OK;
     char body[64] = {0};
     const int received = httpd_req_recv(req, body, sizeof(body) - 1);
     if (received <= 0) return ESP_FAIL;
@@ -316,7 +316,7 @@ static esp_err_t ventilation_post_handler(httpd_req_t *req)
 static esp_err_t inlet_speed_post_handler(httpd_req_t *req)
 {
 #if CONFIG_NILAN_ENABLE_DEV_WRITES
-    if (!nilan_onboarding_authorized(req)) return ESP_OK;
+    if (!gateway_onboarding_authorized(req)) return ESP_OK;
     char body[64] = {0};
     const int received = httpd_req_recv(req, body, sizeof(body) - 1);
     if (received <= 0) return ESP_FAIL;
@@ -344,7 +344,7 @@ static esp_err_t inlet_speed_post_handler(httpd_req_t *req)
 static esp_err_t exhaust_speed_post_handler(httpd_req_t *req)
 {
 #if CONFIG_NILAN_ENABLE_DEV_WRITES
-    if (!nilan_onboarding_authorized(req)) return ESP_OK;
+    if (!gateway_onboarding_authorized(req)) return ESP_OK;
     char body[64] = {0};
     const int received = httpd_req_recv(req, body, sizeof(body) - 1);
     if (received <= 0) return ESP_FAIL;
@@ -907,9 +907,37 @@ static bool mqtt_reload_from_nvs(void)
     return true;
 }
 
+static esp_err_t onboarding_mqtt_reload(void)
+{
+    return mqtt_reload_from_nvs() ? ESP_OK : ESP_FAIL;
+}
+
+static bool onboarding_mqtt_connected(void)
+{
+    return s_mqtt_connected;
+}
+
+static const gateway_onboarding_config_t s_onboarding_config = {
+    .device_id_prefix = "zmartify-hvac-nilan",
+    .device_id_mac_bytes = 3,
+    .hardware = "esp32-s3r8",
+    .product = "nilan-comfort-302-cts602",
+    .capabilities_json = "\"nilan-cts602\",\"mqtt\",\"homie-v5\",\"ota\",\"rs485\"",
+    .mqtt_reload = onboarding_mqtt_reload,
+    .mqtt_connected = onboarding_mqtt_connected,
+};
+
 bool nilan_edge_start(void)
 {
-    nilan_onboarding_init(mqtt_reload_from_nvs);
+#if CONFIG_NILAN_ENABLE_DEV_DIAGNOSTICS
+    const bool dev_diagnostics = true;
+#else
+    const bool dev_diagnostics = false;
+#endif
+    if (gateway_onboarding_init(&s_onboarding_config, dev_diagnostics) != ESP_OK ||
+        gateway_onboarding_start_bootstrap() != ESP_OK) {
+        return false;
+    }
     uint8_t mac[6] = {0};
     (void)esp_read_mac(mac, ESP_MAC_WIFI_STA);
     (void)snprintf(s_device_id, sizeof(s_device_id), "zmartify-hvac-nilan-%02x%02x%02x",
@@ -939,9 +967,11 @@ bool nilan_edge_start(void)
     const httpd_uri_t version_uri = {
         .uri = "/version", .method = HTTP_GET, .handler = version_get_handler
     };
+#if CONFIG_NILAN_ENABLE_DEV_DIAGNOSTICS
     const httpd_uri_t raw_uri = {
         .uri = "/api/v1/nilan/raw", .method = HTTP_GET, .handler = raw_get_handler
     };
+#endif
     const httpd_uri_t ventilation_uri = {
         .uri = "/api/v1/nilan/ventilation", .method = HTTP_POST,
         .handler = ventilation_post_handler
@@ -967,22 +997,22 @@ bool nilan_edge_start(void)
         .handler = exhaust_speed_post_handler
     };
     const httpd_uri_t identity_uri = {
-        .uri = "/identity", .method = HTTP_GET, .handler = nilan_identity_get_handler
+        .uri = "/identity", .method = HTTP_GET, .handler = gateway_onboarding_identity_get_handler
     };
     const httpd_uri_t claim_token_uri = {
-        .uri = "/claim-token", .method = HTTP_GET, .handler = nilan_claim_token_get_handler
+        .uri = "/claim-token", .method = HTTP_GET, .handler = gateway_onboarding_claim_token_get_handler
     };
     const httpd_uri_t onboarding_status_uri = {
         .uri = "/onboarding/status", .method = HTTP_GET,
-        .handler = nilan_onboarding_status_get_handler
+        .handler = gateway_onboarding_status_get_handler
     };
     const httpd_uri_t onboarding_configure_uri = {
         .uri = "/onboarding/configure", .method = HTTP_POST,
-        .handler = nilan_onboarding_configure_post_handler
+        .handler = gateway_onboarding_configure_post_handler
     };
     const httpd_uri_t onboarding_reset_uri = {
         .uri = "/onboarding/reset", .method = HTTP_POST,
-        .handler = nilan_onboarding_reset_post_handler
+        .handler = gateway_onboarding_reset_post_handler
     };
     if (httpd_register_uri_handler(s_http, &health_uri) != ESP_OK ||
         httpd_register_uri_handler(s_http, &status_uri) != ESP_OK ||
